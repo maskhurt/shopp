@@ -1,20 +1,33 @@
-import Anthropic from "@anthropic-ai/sdk";
-import { db, sendText } from "./shop";
+import { db, env, sendText } from "./shop";
 import { deliverAlert } from "./alerts";
 
 const FALLBACK = "Let me confirm with the shop and get back to you.";
 const now = () => new Date().toISOString();
 
-const tools: Anthropic.Tool[] = [
-  { name: "search_products",
-    description: "Search the shop's stock. Use one or two words, e.g. 'tv' or 'router'.",
-    input_schema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
-  { name: "create_request",
-    description: "Save a request and alert the owner, after the customer confirms. For handovers use kind callback.",
-    input_schema: { type: "object", required: ["kind", "details"], properties: {
-      kind: { type: "string", enum: ["order", "repair", "warranty", "callback", "other"] },
-      customer_name: { type: "string" }, details: { type: "string" } } } },
+export type ChatMessage = { role: "user" | "assistant"; content: string };
+
+const fn = (name: string, description: string, properties: object, required: string[]) => ({
+  type: "function", function: { name, description, parameters: { type: "object", properties, required } },
+});
+const tools = [
+  fn("search_products", "Search the shop's stock. Use one or two words, e.g. 'tv' or 'router'.",
+    { query: { type: "string" } }, ["query"]),
+  fn("create_request", "Save a request and alert the owner, after the customer confirms. For handovers use kind callback.",
+    { kind: { type: "string", enum: ["order", "repair", "warranty", "callback", "other"] },
+      customer_name: { type: "string" }, details: { type: "string" } }, ["kind", "details"]),
 ];
+
+async function askModel(messages: object[]) {
+  const base = process.env.AI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta/openai";
+  const res = await fetch(`${base}/chat/completions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env("GEMINI_API_KEY")}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: process.env.AI_MODEL || "gemini-3.1-flash-lite", messages, tools }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw Object.assign(new Error(`AI ${res.status}: ${(await res.text()).slice(0, 300)}`), { status: res.status });
+  return (await res.json()).choices[0].message;
+}
 
 export async function isActive(owner: string) {
   const r = await db().from("shop_settings").select("agent_active").eq("owner_id", owner).maybeSingle();
@@ -47,6 +60,7 @@ export async function runTool(name: string, input: any, c: Convo): Promise<strin
     kind: input.kind, customer_name: input.customer_name, details: input.details,
   }).select("id").single();
   if (r.error) throw r.error;
+  if (c.customer_phone === "TEST") return "Test request saved. It appears in Reports.";
   const n = await s.from("notifications")
     .insert({ request_id: r.data.id, channel: "whatsapp" }).select("id").single();
   if (n.error) throw n.error;
@@ -54,15 +68,15 @@ export async function runTool(name: string, input: any, c: Convo): Promise<strin
   return "Request saved. The shop will follow up.";
 }
 
-async function think(c: Convo): Promise<string> {
+export async function think(c: Convo, given?: ChatMessage[]): Promise<string> {
   const s = db();
   const shop = await s.from("shop_settings").select("*").eq("owner_id", c.owner_id).single();
   if (shop.error) throw shop.error;
   const past = await s.from("messages").select("sender, body")
     .eq("conversation_id", c.id).order("id", { ascending: false }).limit(20);
   if (past.error) throw past.error;
-  const history: Anthropic.MessageParam[] = past.data.reverse().map((m) => ({
-    role: m.sender === "customer" ? "user" : "assistant", content: m.body }));
+  const history: ChatMessage[] = given ? [...given] : past.data.reverse().map((m) => ({
+    role: m.sender === "customer" ? "user" as const : "assistant" as const, content: m.body }));
   while (history[0]?.role === "assistant") history.shift();
 
   const { owner_id: _, report_sent_on: __, ...details } = shop.data;
@@ -77,24 +91,21 @@ For orders, repairs and warranty claims, collect the name, item and details, rea
 For complaints, refunds, bulk orders, bargaining or requests for a person, create a callback request.
 For smoke, fire, a swelling battery or electric shock: stop using the device, unplug only if safe, call 999 if anyone is in danger, then create a callback request.`;
 
-  const claude = new Anthropic({ timeout: 20_000, maxRetries: 1 });
+  const messages: any[] = [{ role: "system", content: system }, ...history];
   for (let turn = 0; turn < 4; turn++) {
-    const res = await claude.messages.create({
-      model: "claude-sonnet-5-6", max_tokens: 1024, system, tools, messages: history });
-    if (res.stop_reason !== "tool_use")
-      return res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim() || FALLBACK;
-    history.push({ role: "assistant", content: res.content });
-    const results: Anthropic.ToolResultBlockParam[] = [];
-    for (const b of res.content) {
-      if (b.type !== "tool_use") continue;
+    const answer = await askModel(messages);
+    if (!answer.tool_calls?.length) return answer.content?.trim() || FALLBACK;
+    messages.push(answer); // sent back unchanged: Gemini needs its own extra fields
+    for (const call of answer.tool_calls) {
+      let content: string;
       try {
-        results.push({ type: "tool_result", tool_use_id: b.id, content: await runTool(b.name, b.input, c) });
+        content = await runTool(call.function.name, JSON.parse(call.function.arguments || "{}"), c);
       } catch (e) {
-        console.error(b.name, e);
-        results.push({ type: "tool_result", tool_use_id: b.id, content: "Tool failed", is_error: true });
+        console.error(call.function.name, e);
+        content = "Tool failed";
       }
+      messages.push({ role: "tool", tool_call_id: call.id, content });
     }
-    history.push({ role: "user", content: results });
   }
   return FALLBACK;
 }

@@ -3,6 +3,8 @@ const fs = require("fs");
 const path = require("path");
 
 const files = {
+  "page-test.tsx": "app/test/page.tsx",
+  "route-test.ts": "app/api/test/route.ts",
   "page-reports.tsx": "app/page.tsx",
   "page-stock.tsx": "app/stock/page.tsx",
   "page-settings.tsx": "app/settings/page.tsx",

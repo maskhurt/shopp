@@ -27,7 +27,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
     <header>
       <b>Shop agent</b>
       {signedIn && <nav>
-        {[["/", "Reports"], ["/stock", "Stock"], ["/settings", "Settings"]].map(([href, label]) =>
+        {[["/", "Reports"], ["/stock", "Stock"], ["/test", "Test chat"], ["/settings", "Settings"]].map(([href, label]) =>
           <Link key={href} href={href} aria-current={path === href ? "page" : undefined}>{label}</Link>)}
       </nav>}
       {install && <button onClick={() => { install.prompt(); setInstall(null); }}>Install app</button>}
